@@ -1,0 +1,8 @@
+# Build output: the app is rebuilt from source and the DMG is published as a release asset.
+tvcast.app/
+dist/
+*.dmg
+
+.DS_Store
+__pycache__/
+*.pyc
