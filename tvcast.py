@@ -274,8 +274,13 @@ class App:
         self.history = self._load_history()
         self.queue = []         # paths that play after the current one
         self.now_started = 0
+        self.seen = (0, 0)      # last position/duration seen while self.now was playing
         self.advancing = False
         self.net_error = None
+        self.status_lock = threading.Lock()   # one TV poll at a time (see status())
+        self.last_status = None
+        self.status_at = 0      # when last_status's poll started
+        self.stale_at = 0       # when something changed that makes last_status out of date
 
     # -- devices
     def discover(self):
@@ -457,9 +462,17 @@ class App:
         title = os.path.splitext(name)[0]
         duration = self.duration(path)
         self.cast_seq += 1
-        r.play_url(url, title, mime, os.path.getsize(path), duration)
-        self.now = {"path": path, "title": title, "duration": duration}
+        self.now_started = time.time()   # so the Stop play_url sends doesn't look like the last video ending
+        try:
+            r.play_url(url, title, mime, os.path.getsize(path), duration)
+        except Exception:
+            self.media.pop(token, None)
+            raise
+        self.media = {token: path}       # links to earlier videos stop working
         self.now_started = time.time()
+        self.seen = (0, duration)
+        self.now = {"path": path, "title": title, "duration": duration}
+        self.stale_at = time.time()
         if start and start > 5:
             threading.Thread(target=self._seek_when_playing,
                              args=(r, start, self.cast_seq), daemon=True).start()
@@ -478,25 +491,34 @@ class App:
             time.sleep(0.7)
 
     def control(self, action, value=None):
+        try:
+            return self._control(action, value)
+        finally:
+            self.stale_at = time.time()
+
+    def _control(self, action, value=None):
         r = self.renderer()
         if action == "wake":
             r.wake()
             self.rediscover_soon()
             return
         if action == "next":
-            if not self.queue:
+            with self.lock:
+                path = self.queue.pop(0) if self.queue else None
+            if not path:
                 raise DLNAError("Nothing queued")
-            path = self.queue.pop(0)
             res = self.resume_for(path)
             self.cast(path, res["pos"] if res else 0)
             return
         if action == "unqueue":
             i = int(value)
-            if 0 <= i < len(self.queue):
-                self.queue.pop(i)
+            with self.lock:
+                if 0 <= i < len(self.queue):
+                    self.queue.pop(i)
             return
         if action == "clear_queue":
-            self.queue = []
+            with self.lock:
+                self.queue = []
             return
         if action == "toggle":
             action = "pause" if r.state() == "PLAYING" else "play"
@@ -527,12 +549,26 @@ class App:
         else:
             raise DLNAError("Unknown action %s" % action)
 
-    def status(self):
+    def status(self, max_age=0):
+        """What the TV is doing. The page, the tracker and the keyboard all ask, but only
+        one poll runs at a time, so two of them can't both act on the same video ending.
+        A caller may accept a result up to max_age seconds old instead of asking the TV."""
+        with self.status_lock:
+            started = time.time()
+            if self.last_status and self.status_at > self.stale_at and started - self.status_at < max_age:
+                return self.last_status
+            out = self._poll()
+            out["now"] = self.now
+            self.last_status, self.status_at = out, started
+            return out
+
+    def _poll(self):
         r = self.current
-        out = {"device": r.info() if r else None, "now": self.now, "state": "NO_TV",
+        out = {"device": r.info() if r else None, "state": "NO_TV",
                "position": 0, "duration": 0, "volume": None, "searching": self.discovering,
                "net_error": self.net_error,
-               "queue": [{"path": q, "title": os.path.splitext(os.path.basename(q))[0]} for q in self.queue]}
+               "queue": [{"path": q, "title": os.path.splitext(os.path.basename(q))[0]}
+                         for q in list(self.queue)]}
         if r is None:
             return out
         try:
@@ -549,14 +585,19 @@ class App:
         if out["state"] in ("STOPPED", "NO_MEDIA_PRESENT"):
             out["position"], out["duration"] = 0, 0   # TV keeps a stale position after Stop
             if self.now and time.time() - self.now_started > 8:
-                self.now = None    # it ended by itself (our Stop clears self.now first)
-                self.play_next_async()
+                # Stopped on the TV (our own Stop clears self.now first). Only move on to
+                # Up next if it reached the end, not if someone pressed Stop on the remote.
+                self.now = None
+                pos, dur = self.seen
+                if (pos >= dur - max(min(45, dur * 0.05), 15)) if dur else pos > 0:
+                    self.play_next_async()
         else:
             if self.now and out["tv_title"] and out["tv_title"] != self.now["title"]:
                 self.now = None    # another app took over the TV; don't record its position
             if not out["duration"] and self.now:
                 out["duration"] = self.now.get("duration", 0)
             if self.now and out["state"] in ("PLAYING", "PAUSED_PLAYBACK"):
+                self.seen = (out["position"], out["duration"])
                 self._record(out["position"], out["duration"])
         try:
             out["volume"] = r.volume(retries=1, timeout=3)
@@ -589,13 +630,14 @@ class App:
                 "dirs": dirs, "files": files}
 
     def play_next_async(self):
-        if self.advancing or not self.queue:
-            return
-        self.advancing = True
+        with self.lock:
+            if self.advancing or not self.queue:
+                return
+            self.advancing = True
+            path = self.queue.pop(0)
 
         def run():
             try:
-                path = self.queue.pop(0)
                 res = self.resume_for(path)
                 self.cast(path, res["pos"] if res else 0)
             except DLNAError as e:
@@ -624,7 +666,8 @@ class App:
             time.sleep(0.3)
         res = self.resume_for(files[0])
         now = self.cast(files[0], res["pos"] if res else 0)
-        self.queue = files[1:]
+        with self.lock:
+            self.queue = files[1:]
         return {"now": now, "queued": len(self.queue), "resumed": bool(res)}
 
     def locate(self, name, size, mtime_ms=0):
@@ -716,9 +759,18 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     # The control page and API are only for this Mac; the TV only gets /media/<token>/.
-    def _local_only(self):
+    def _local_only(self, api=True):
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-        if self.client_address[0] in ("127.0.0.1", "::1") and host in ("127.0.0.1", "localhost", "::1"):
+        ok = self.client_address[0] in ("127.0.0.1", "::1") and host in ("127.0.0.1", "localhost", "::1")
+        if ok and api:
+            # A web page open in a browser on this Mac also connects from 127.0.0.1, so
+            # refuse requests a browser says came from another site. Browsers send Origin
+            # with every POST; the tvcast app's curl sends neither header.
+            origins = ["http://%s:%d" % (h, self.app.port) for h in ("127.0.0.1", "localhost", "[::1]")]
+            origin = self.headers.get("Origin")
+            site = self.headers.get("Sec-Fetch-Site")
+            ok = (origin is None or origin in origins) and site in (None, "same-origin", "none")
+        if ok:
             return True
         self._json({"error": "forbidden"}, 403)
         return False
@@ -749,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         if url.path.startswith("/media/"):
             return self._media(url.path, head)
-        if not self._local_only():
+        if not self._local_only(api=url.path != "/"):
             return
         q = urllib.parse.parse_qs(url.query)
         qpath = (q.get("path") or [""])[0]
@@ -760,7 +812,7 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/ping":
                 self._json({"ok": True, "app": "tvcast"})
             elif url.path == "/api/status":
-                self._json(app.status())
+                self._json(app.status(max_age=0.9))
             elif url.path == "/api/devices":
                 if q.get("refresh"):
                     app.discover()
@@ -974,7 +1026,7 @@ def main():
             time.sleep(5)
             if app.now:
                 try:
-                    app.status()
+                    app.status(max_age=4.5)   # skipped while the open page is polling
                 except Exception:
                     pass
     threading.Thread(target=tracker, daemon=True).start()

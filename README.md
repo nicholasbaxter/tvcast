@@ -108,8 +108,9 @@ Most of the work was not the protocol itself but how real TVs behave:
 tvcast runs an HTTP server on your network, so here is exactly what it exposes:
 
 - **The control page and API answer only this Mac.** Requests must come from a loopback address _and_ carry a loopback `Host` header. Checking the `Host` header blocks DNS-rebinding attacks.
-- **The TV can only reach `/media/<token>/…`.** Each cast gets a new random 72-bit token, mapped to the one file you chose. Nothing else on your disk can be listed or fetched over the network.
-- **Media is served over plain HTTP,** because DLNA renderers don't support TLS. While tvcast is running, anyone on your network who has a token URL can download that file.
+- **Other websites can't drive it.** A page open in your browser also connects from this Mac, so API requests whose `Origin` or `Sec-Fetch-Site` header says they came from another site are refused. That means a site you visit can't change the volume, stop playback, quit tvcast or cast files from your disk.
+- **The TV can only reach `/media/<token>/…`.** Each cast gets a new random 72-bit token, mapped to the one file you chose, and the previous token stops working. Nothing else on your disk can be listed or fetched over the network.
+- **Media is served over plain HTTP,** because DLNA renderers don't support TLS. While a video is playing, anyone on your network who has its token URL can download that file.
 - **No telemetry and no internet access.** All traffic stays between your Mac and devices on your local network.
 
 ## Compatibility
