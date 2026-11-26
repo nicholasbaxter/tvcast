@@ -138,7 +138,7 @@ ffmpeg -i in.mkv -c:v libx264 -crf 18 -c:a aac out.mp4
 ## Building from source
 
 ```sh
-git clone https://github.com/YOUR-USERNAME/tvcast.git && cd tvcast
+git clone https://github.com/nicholasbaxter/tvcast.git && cd tvcast
 python3 tvcast.py          # run it directly, no build step
 ./build_app.sh             # build tvcast.app
 ./make_dmg.sh              # build tvcast.app and package dist/tvcast.dmg
